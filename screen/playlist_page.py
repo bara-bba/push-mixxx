@@ -195,7 +195,9 @@ class PlaylistPage:
                                    if min(frame.getpixel((x, y))) > 220)
         if white(286, 320) > 20 and white(420, 540) > 40:
             return 'autodj'      # its buttons and the transition combo box
-        if white(286, 370) > 40 and white(420, 540) < 5:
+        # the button starts at the pane's left edge; a white cover art in the
+        # table's first row (x 320-350) alone mustn't look like it
+        if white(286, 318) > 20 and white(286, 370) > 40 and white(420, 540) < 5:
             return 'recordings'
         return 'table'
 

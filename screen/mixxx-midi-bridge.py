@@ -30,7 +30,10 @@ import mido
 import psutil
 from PIL import Image, ImageDraw, ImageFont
 
-from mixxx_capture import MixxxSkinCapture, _x11_focus_main, close_mixxx_popups, focus_mixxx
+from mixxx_capture import (MixxxSkinCapture, _is_main_title, _x11_focus_main, _x11_windows,
+                           close_mixxx_popups, focus_mixxx)
+from loading_page import LoadingPage, MixxxBootProgress
+import mixxx_capture
 import playlist_analysis
 from playlist_analysis import AnalysisProgress
 from library_pages import AutoDJPage, RecordingsPage
@@ -46,17 +49,9 @@ from pi_stats import BODY_BOLD_FONTS, DISPLAY_FONTS, EDGE, INK, LIME, LINE, DIM,
 
 Push2Display = importlib.import_module('mixxx-to-push2').Push2Display
 
-MONO_FONT_CANDIDATES = ["consola.ttf", "cour.ttf", "arial.ttf"]
 
-
-def _load_font(size):
-    for name in MONO_FONT_CANDIDATES:
-        try:
-            return ImageFont.truetype(name, size)
-        except Exception:
-            continue
-    return ImageFont.load_default()
-
+LOADING = ('LOADING',)   # _status(): show Pushy's loading screen
+MAIN_WINDOW_SETTLE_SECONDS = 1.5   # Mixxx's window up -> its skin painted
 
 # Capped well below the Push's 60Hz: on the Pi 3 capture + conversion costs
 # real CPU that Mixxx's audio and track analysis need. Mix shows moving
@@ -118,7 +113,6 @@ CC_USER = 59  # unused by push-mixxx; toggles the Pi stats page
 LED_DIM = 64
 LED_BRIGHT = 127
 
-COLOR_GRAY = (110, 110, 110)
 
 
 class MixxxState:
@@ -153,6 +147,8 @@ class MixxxMidiBridge:
         self._ejecting = False
         self._ejected = False
         self._mixxx_up = (0.0, True)  # (checked at, running)
+        self._main_seen = (0.0, None)  # (checked at, monotonic time Mixxx's main window appeared)
+        self.loading_page = LoadingPage(MixxxBootProgress(lambda: self._main_seen[1] is not None))
         self.push2 = Push2Display()
         self.state = MixxxState()
         self.running = False
@@ -444,12 +440,26 @@ class MixxxMidiBridge:
             print(f'[display] frame saved to {FRAME_DUMP}', flush=True)
         return frame
 
+    def _mixxx_ready(self):
+        """Mixxx's main window is up (and had a moment to paint the skin):
+        until then Mixxx is still booting (splash, library scan)."""
+        if mixxx_capture.user32 is not None:
+            return True   # Windows (development): no X windows to look at
+        checked, since = self._main_seen
+        now = time.monotonic()
+        if now - checked > (3.0 if since else 0.5):   # watch closely only while booting
+            up = any(_is_main_title(name) for _, name in _x11_windows())
+            since = (since or now) if up else None
+            self._main_seen = (now, since)
+        return since is not None and now - since >= MAIN_WINDOW_SETTLE_SECONDS
+
     def _status(self):
-        """(title, note) when the Pi isn't showing Mixxx, else None."""
+        """(title, note) when the Pi isn't showing Mixxx, LOADING while Mixxx
+        starts (Pushy's loading screen instead of Mixxx's boot), else None."""
         if self._ejecting:
             return 'EJECTING USB', 'saving the library - do not unplug'
         if self._restarting:
-            return 'RESTARTING MIXXX', 'back in about a minute'
+            return LOADING
         if not self.music_drive:
             return None
         if not os.path.ismount(self.music_drive):
@@ -458,13 +468,20 @@ class MixxxMidiBridge:
             return 'INSERT USB DRIVE', 'Mixxx starts when a music drive is plugged in'
         self._ejected = False
         if not self._mixxx_running():
-            return 'STARTING MIXXX', 'loading the library from the USB drive'
+            self._main_seen = (0.0, None)   # its next start is a new boot
+            return LOADING
+        if not self._mixxx_ready():
+            return LOADING
         return None
 
     def _base_frame(self):
         if self.show_stats:
             return self.pi_stats.render()
         status = self._status()
+        if status is LOADING:
+            return self.loading_page.render()
+        if status is None and self.loading_page.closing():
+            return self.loading_page.render(done=True)   # Mixxx is ready: the loading screen's end
         if status:
             return self._box(Image.new('RGB', (960, 160), INK), *status)
         frame = self.skin_capture.capture()
@@ -482,7 +499,7 @@ class MixxxMidiBridge:
             return frame
         if self._last_skin_frame is not None:
             return self._last_skin_frame
-        return self._not_found_frame()
+        return self.loading_page.render()   # no capture yet
 
     def _playlists_overlay(self, frame):
         """Library nav + playlist list over the Browse page (playlist_page.py)."""
@@ -822,12 +839,6 @@ class MixxxMidiBridge:
         fill_x = bx0 + 1 + int((bx1 - bx0 - 2) * frac)
         if fill_x > bx0 + 1:
             draw.rectangle([bx0 + 1, by0 + 1, fill_x, by1 - 1], fill=LIME)
-        return img
-
-    def _not_found_frame(self):
-        img = Image.new('RGB', (960, 160), color=(0, 0, 0))
-        draw = ImageDraw.Draw(img)
-        draw.text((320, 70), "Mixxx window not found", font=_load_font(20), fill=COLOR_GRAY)
         return img
 
     def _frame_producer(self):

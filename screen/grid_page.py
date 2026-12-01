@@ -81,7 +81,7 @@ class GridPage:
         if other == 2:
             draw.line([0, ly0, 959, ly0], fill=EDGE)
         hints = [('◄ ►', 'grid earlier / later'), ('▲ ▼', 'BPM ±0.01'), ('SHIFT', '× 10'), ('DELETE', 'undo all'),
-                 ('JOG', 'scrub'), ('SHIFT + A / B', 'switch deck'), ('SELECT', 'exit')]
+                 ('JOG', 'scrub'), ('SELECT + A / B', 'switch deck'), ('SELECT', 'exit')]
         x, y = 10, ly0 + (ly1 - ly0) // 2 - 8
         for key, what in hints:
             draw.text((x, y), key, font=self._f_bold, fill=LINE)

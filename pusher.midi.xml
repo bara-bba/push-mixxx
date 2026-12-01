@@ -202,6 +202,10 @@
                 <status>0xB0</status><midino>0x31</midino>
                 <options><script-binding/></options></control>
 
+            <control><group></group><key>PUSH2T.setupBtn</key>
+                <description>SETUP CC30 (0x1E) - held = screen app restarts Mixxx; blocks the SELECT grid hold</description>
+                <status>0xB0</status><midino>0x1E</midino>
+                <options><script-binding/></options></control>
             <control><group></group><key>PUSH2T.selectBtn</key>
                 <description>SELECT – hold 2 s in Device: beatgrid edit mode – CC48 (0x30)</description>
                 <status>0xB0</status><midino>0x30</midino>
@@ -243,12 +247,12 @@
                 <options><script-binding/></options></control>
 
             <control><group></group><key>PUSH2T.deckSelA</key>
-                <description>Select Deck A (SHIFT + press; plain press releases) – CC23 (0x17)</description>
+                <description>Select Deck A (SELECT + press; plain press releases) – CC23 (0x17)</description>
                 <status>0xB0</status><midino>0x17</midino>
                 <options><script-binding/></options></control>
 
             <control><group></group><key>PUSH2T.deckSelB</key>
-                <description>Select Deck B (SHIFT + press; plain press releases) – CC27 (0x1B)</description>
+                <description>Select Deck B (SELECT + press; plain press releases) – CC27 (0x1B)</description>
                 <status>0xB0</status><midino>0x1B</midino>
                 <options><script-binding/></options></control>
 
@@ -303,7 +307,7 @@
                 <options><script-binding/></options></control>
 
             <control><group></group><key>PUSH2T.fxEnc72</key>
-                <description>Encoder CC72 (0x48) – effect knob in Mix scene</description>
+                <description>Encoder CC72 (0x48) – effect knob in Clip scene, else fine tempo of deck A (when selected)</description>
                 <status>0xB0</status><midino>0x48</midino>
                 <options><script-binding/></options></control>
 
@@ -313,7 +317,7 @@
                 <options><script-binding/></options></control>
 
             <control><group></group><key>PUSH2T.fxEnc76</key>
-                <description>Encoder CC76 (0x4C) – effect knob in Mix scene</description>
+                <description>Encoder CC76 (0x4C) – effect knob in Clip scene, else fine tempo of deck B (when selected)</description>
                 <status>0xB0</status><midino>0x4C</midino>
                 <options><script-binding/></options></control>
 

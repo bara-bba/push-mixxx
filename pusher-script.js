@@ -369,6 +369,7 @@ PUSH2T.connectDeck = function (group, side) {
     PUSH2T.safeConnect(group, 'cue_point', function (v) {
         PUSH2T.setPad(pd('cue'), PUSH2T._cueColor(group, side));
     });
+    PUSH2T.cueOnLoad(group);
 
     // ── Sync ──
     PUSH2T.safeConnect(group, 'sync_enabled', function (v) {
@@ -466,8 +467,8 @@ PUSH2T.drawBeatgrid = function () {
 };
 
 // ─── DECK SELECT (CC23 = Deck A, CC27 = Deck B; the spare 4th button of each
-// Load bank). SHIFT + press selects that deck (orange) and deselects the
-// other (exclusive). A press WITHOUT shift on either releases everything.
+// Load bank). SELECT + press selects that deck (orange) and deselects the
+// other (exclusive). A press WITHOUT select on either releases everything.
 // Default: none selected. PUSH2T.selectedDeck is 'A', 'B' or null, and
 // PUSH2T.selectedGroup() gives '[Channel1]' / '[Channel2]' / null, for
 // single-deck functions to build on.
@@ -482,7 +483,8 @@ PUSH2T.drawDeckSelect = function () {
 };
 PUSH2T._deckSelect = function (side, v) {
     if (v <= 0) { return; }
-    PUSH2T.selectedDeck = PUSH2T.shiftActive ? side : null;
+    if (PUSH2T.selectHeld) { PUSH2T._selUsed(); }   // SELECT + deck: not a grid hold
+    PUSH2T.selectedDeck = PUSH2T.selectHeld ? side : null;
     PUSH2T.drawDeckSelect();
     PUSH2T.drawStrip();
     print('[PUSH2T] selected deck: ' + (PUSH2T.selectedDeck || 'none'));
@@ -1097,23 +1099,48 @@ PUSH2T.cupPreviewB = false;
 PUSH2T.cupHeldA = false;
 PUSH2T.cupHeldB = false;
 
-// Tolerance (normalized 0..1 playposition) for "playhead is AT the cue point".
-// Tight enough that a deliberate jog nudge counts as "moved" (so CUP re-sets
-// the cue), but loose enough to reliably register a real cue hit after a
-// gotoandstop. ~0.0001 of a track ≈ tens of ms on a typical track.
-PUSH2T.CUE_AT_TOLERANCE = 0.0001;
+// "Playhead is AT the cue point" within this many seconds: tight enough that
+// a deliberate jog nudge counts as "moved" (so CUP sets the cue there), loose
+// enough to register a real cue hit after a gotoandstop.
+PUSH2T.CUE_AT_SECONDS = 0.02;
+
+// Mixxx marks "no cue" with cue_point = -1 exactly; a real cue can be negative
+// (in the lead-in before the track's first sample, e.g. snapped to the grid).
+PUSH2T._hasCue = function (group) {
+    var c = engine.getValue(group, 'cue_point');
+    return Math.abs(c + 1) > 0.5;
+};
+
+// A track loaded onto a stopped deck jumps to its cue point (Mixxx itself
+// loads it at the intro start here), so it sits on the cue like on a CDJ.
+PUSH2T.cueOnLoad = function (group) {
+    // track_samples changes with every new track (track_loaded can stay 1 when
+    // one track replaces another); what's loaded at init stays put
+    var samples = engine.getValue(group, 'track_samples');
+    engine.makeConnection(group, 'track_samples', function (v) {
+        var was = samples;
+        samples = v;
+        if (!(v > 0) || v === was) { return; }
+        engine.beginTimer(150, function () {   // cue_point arrives just after the track
+            if (engine.getValue(group, 'play') || !PUSH2T._hasCue(group)) { return; }
+            engine.setValue(group, 'cue_gotoandstop', 1);
+            engine.setValue(group, 'cue_gotoandstop', 0);
+        }, true);
+    });
+};
 
 // Returns true if the playhead is currently sitting on the cue point.
 PUSH2T._playheadAtCue = function (group) {
     var totalSamples = engine.getValue(group, 'track_samples');
     if (!totalSamples) { return false; }           // no track loaded
     var cueSamples = engine.getValue(group, 'cue_point');
-    if (cueSamples < 0) { return false; }           // no cue set yet
+    if (!PUSH2T._hasCue(group)) { return false; }  // no cue set yet
     // cue_point and track_samples are reported on the same scale here, so
     // cueSamples / track_samples gives the cue's normalized 0..1 position.
-    var cuePos  = cueSamples / totalSamples;
-    var playPos = engine.getValue(group, 'playposition');
-    return Math.abs(playPos - cuePos) <= PUSH2T.CUE_AT_TOLERANCE;
+    // Samples are interleaved stereo: 2 per frame.
+    var rate = engine.getValue(group, 'track_samplerate') || 44100;
+    var playSamples = engine.getValue(group, 'playposition') * totalSamples;
+    return Math.abs(playSamples - cueSamples) <= PUSH2T.CUE_AT_SECONDS * rate * 2;
 };
 
 // CUP LED color for the given deck: brighter orange while held, dim orange
@@ -1124,37 +1151,38 @@ PUSH2T._cueColor = function (group, side) {
     if (held) { return PUSH2T.DJ.cuePressed; }
     var loaded = engine.getValue(group, 'track_loaded');
     var cuePoint = engine.getValue(group, 'cue_point');
-    return (loaded && cuePoint >= 0) ? PUSH2T.padOn(pad) : PUSH2T.padOff(pad);
+    return (loaded && PUSH2T._hasCue(group)) ? PUSH2T.padOn(pad) : PUSH2T.padOff(pad);
 };
 
-// Shared stopped-deck decision for CUP: returns 'preview' (jump to/preview
-// the existing cue) or 'set' (set a new cue / relocate it to the cursor).
-//   No cue yet                       -> 'set'
-//   Playhead already at the cue      -> 'preview'
-//   SHIFT held                       -> 'set' (explicit relocate, always)
-//   Playhead sitting at the native
-//     start (~sample 0) and NOT the
-//     cue -> 'preview'. This is the freshly-loaded-track default position,
-//     not a deliberate scrub, so treat it the same as being at the cue
-//     instead of silently overwriting a real cue on the very first press.
-//   Otherwise (deliberately scrubbed/jogged somewhere else) -> 'set', so
-//     scrub-then-press-CUP still relocates the cue like before.
-PUSH2T.CUE_FRESH_TOLERANCE = 0.0005;
+// CUP works like a Pioneer CDJ (independent of Preferences > Decks > Cue mode):
+//   Playing                         -> back to the cue and stop
+//   Stopped, no cue yet              -> set the cue here
+//   Stopped AT the cue               -> hold = play from it, release = back to
+//                                       it (PLAY while holding keeps playing)
+//   Stopped anywhere else            -> set the cue here (jog to the spot, CUE)
+// A track loading onto a stopped deck sits on its cue (see PUSH2T.cueOnLoad),
+// like a CDJ, so the first press previews it instead of overwriting it.
 PUSH2T._cupStoppedAction = function (group) {
-    var cuePt = engine.getValue(group, 'cue_point');
-    if (cuePt < 0) { return 'set'; }
-    var atCue = PUSH2T._playheadAtCue(group);
-    if (atCue) { return 'preview'; }
-    if (PUSH2T.shiftActive) { return 'set'; }
-    var pos = engine.getValue(group, 'playposition');
-    if (pos < PUSH2T.CUE_FRESH_TOLERANCE) { return 'preview'; }
-    return 'set';
+    if (!PUSH2T._hasCue(group)) { return 'set'; }
+    return PUSH2T._playheadAtCue(group) ? 'preview' : 'set';
+};
+
+// Set the cue here. With quantize on Mixxx snaps it to the nearest beat:
+// then move the playhead onto it too (as a CDJ does), so the next press
+// finds the deck on its cue and previews instead of setting it again.
+PUSH2T._cueSet = function (group) {
+    engine.setValue(group, 'cue_set', 1);
+    engine.setValue(group, 'cue_set', 0);
+    engine.beginTimer(40, function () {
+        if (!engine.getValue(group, 'play') && !PUSH2T._playheadAtCue(group)) {
+            engine.setValue(group, 'cue_gotoandstop', 1);
+            engine.setValue(group, 'cue_gotoandstop', 0);
+        }
+    }, true);
 };
 
 PUSH2T.cupA = function (ch, ctrl, val) {
-    // CUP behavior, independent of Preferences > Decks > Cue mode.
-    //   Playing -> jump to cue and stop (release = no-op)
-    //   Stopped -> see PUSH2T._cupStoppedAction
+    // CDJ cue, see PUSH2T._cupStoppedAction
     PUSH2T.cupHeldA = val > 0;
     PUSH2T.setPad(PUSH2T.PAD.cueA, PUSH2T._cueColor('[Channel1]', 'A'));
     if (val > 0) {
@@ -1163,8 +1191,7 @@ PUSH2T.cupA = function (ch, ctrl, val) {
             engine.setValue('[Channel1]', 'cue_gotoandstop', 0);
             PUSH2T.cupPreviewA = false;
         } else if (PUSH2T._cupStoppedAction('[Channel1]') === 'set') {
-            engine.setValue('[Channel1]', 'cue_set', 1);
-            engine.setValue('[Channel1]', 'cue_set', 0);
+            PUSH2T._cueSet('[Channel1]');
             PUSH2T.cupPreviewA = false;
         } else {
             engine.setValue('[Channel1]', 'cue_gotoandplay', 1);
@@ -1188,8 +1215,7 @@ PUSH2T.cupB = function (ch, ctrl, val) {
             engine.setValue('[Channel2]', 'cue_gotoandstop', 0);
             PUSH2T.cupPreviewB = false;
         } else if (PUSH2T._cupStoppedAction('[Channel2]') === 'set') {
-            engine.setValue('[Channel2]', 'cue_set', 1);
-            engine.setValue('[Channel2]', 'cue_set', 0);
+            PUSH2T._cueSet('[Channel2]');
             PUSH2T.cupPreviewB = false;
         } else {
             engine.setValue('[Channel2]', 'cue_gotoandplay', 1);
@@ -2469,21 +2495,45 @@ PUSH2T.browseEncoder = function (c, t, v) {
 
 PUSH2T.GRID_HOLD_MS = 2000;
 PUSH2T._selHold = 0;
+PUSH2T.selectHeld = false;
+PUSH2T._selConsumed = false;   // this SELECT press did something (deck select / grid entered)
 // SELECT: hold GRID_HOLD_MS in Device on the selected deck = beatgrid edit
-// mode (PUSH2T.gridEnter); in grid edit any press leaves it. A short press does
-// nothing. (It used to toggle colour-edit mode; the colours are baked into
-// PUSH2T.SAVED now. _colorToggle is kept should the editor be needed again.)
+// mode (PUSH2T.gridEnter). SELECT + a deck select button (CC23 / CC27) selects
+// that deck instead (and in grid edit switches the edited deck). A SELECT press
+// on its own leaves grid edit, on release. (It used to toggle colour-edit mode;
+// the colours are baked into PUSH2T.SAVED now. _colorToggle is kept should the
+// editor be needed again.)
+PUSH2T._selUsed = function () {
+    PUSH2T._selConsumed = true;
+    if (PUSH2T._selHold) { engine.stopTimer(PUSH2T._selHold); PUSH2T._selHold = 0; }
+};
 PUSH2T.selectBtn = function (c, t, v) {
     if (PUSH2T._selHold) { engine.stopTimer(PUSH2T._selHold); PUSH2T._selHold = 0; }
-    if (v <= 0) { return; }
-    if (PUSH2T.colorMode) { PUSH2T._colorToggle(); return; }   // never on now, but don't get stuck
-    if (PUSH2T.grid.deck) { PUSH2T.gridExit('select'); return; }
-    if (PUSH2T.scene !== 'device') { return; }
+    PUSH2T.selectHeld = v > 0;
+    if (PUSH2T.colorMode) { if (v > 0) { PUSH2T._colorToggle(); } return; }   // never on now, but don't get stuck
+    if (v <= 0) {
+        if (PUSH2T.grid.deck && !PUSH2T._selConsumed) { PUSH2T.gridExit('select'); }
+        return;
+    }
+    PUSH2T._selConsumed = false;
+    if (PUSH2T.grid.deck || PUSH2T.scene !== 'device' || PUSH2T.setupHeld) { return; }
     PUSH2T._selHold = engine.beginTimer(PUSH2T.GRID_HOLD_MS, function () {
         PUSH2T._selHold = 0;
+        if (PUSH2T.setupHeld) { return; }
+        PUSH2T._selConsumed = true;   // its release mustn't leave the editor it opened
         if (PUSH2T.gridDeck()) { PUSH2T.gridEnter(PUSH2T.gridDeck()); }
         else { PUSH2T.gridHint(); }   // no deck selected (or nothing loaded on it)
     }, true);
+};
+
+// SETUP (CC30) is the screen app's "hold to restart Mixxx": while it's held,
+// SELECT's beatgrid hold mustn't fire (the editor would open over the
+// countdown and Mixxx is about to quit anyway).
+PUSH2T.setupHeld = false;
+PUSH2T.setupBtn = function (c, t, v) {
+    PUSH2T.setupHeld = v > 0;
+    print('[PUSH2T] SETUP ' + (v > 0 ? 'held' : 'released'));
+    if (v > 0 && PUSH2T._selHold) { engine.stopTimer(PUSH2T._selHold); PUSH2T._selHold = 0; }
 };
 
 PUSH2T._colorToggle = function () {
@@ -2510,7 +2560,7 @@ PUSH2T._colorToggle = function () {
 };
 
 // ─── BEATGRID EDIT MODE (hold SELECT 2 s in Device) ──────────────────────────
-// For the selected deck (SHIFT + deck select, as for the tempo strip), with a
+// For the selected deck (SELECT + deck select, as for the tempo strip), with a
 // song loaded; without one the deck select buttons blink instead. The skin shows the Mix page (zoomed
 // scrolling waveforms with the beat lines) and the Pi screen app
 // (screen/grid_page.py) paints the edit panel and the top buttons' labels:
@@ -2520,7 +2570,7 @@ PUSH2T._colorToggle = function () {
 //   105 ÷2  106 ×2  107 UNDO  108 ZOOM (cycles GRID_ZOOMS)  109 DONE
 //   Left/Right     grid earlier / later    Up/Down   BPM +/- 0.01
 //   (SHIFT: x10)   jog/play/cue work as usual to find the beats
-// SHIFT + deck select switches the deck being edited; SELECT, DONE or a scene
+// SELECT + deck select switches the deck being edited; SELECT alone, DONE or a scene
 // button leave. DELETE (lit while editing) puts the grid back as it was when
 // the edit started (gridUndoAll). [Skin],pusher_grid = deck (1/2, 0 = off) + 4 when BEAT 1 is
 // set, pusher_grid_a = BEAT 1 time in 1/10 s, pusher_grid_n = beats the last
@@ -2539,7 +2589,7 @@ PUSH2T.gridDeck = function () {
 // "Select a deck first": the deck select buttons blink a few times
 PUSH2T.gridHint = function () {
     var n = 0;
-    print('[PUSH2T] grid edit: select a deck with a song (SHIFT + deck select) first');
+    print('[PUSH2T] grid edit: select a deck with a song (SELECT + deck select) first');
     var t = engine.beginTimer(150, function () {
         n++;
         var on = n % 2 === 1;
@@ -2741,14 +2791,70 @@ PUSH2T._colorTurn = function (amount) {
     PUSH2T.dumpColors();
 };
 
+// ─── FINE TEMPO (encoder 2 = deck A, encoder 6 = deck B; not in Clip) ────────
+// Only while that deck is the selected one (SELECT + deck select), so a knob
+// brushed by accident does nothing. Each tick sets the deck to an exact BPM
+// (the skin shows it with 2 decimals): 0.01 BPM per tick (~2 BPM a turn);
+// SHIFT + turn jumps to the next whole BPM. Double-tap the knob = back to the
+// track's own tempo (0 %). Sets Mixxx's `bpm` control, which moves `rate`, so
+// the touch strip's dot follows.
+PUSH2T.BPM_FINE_STEP = 0.01;
+PUSH2T.BPM_TAP_MS = 700;            // a touch shorter than this is a tap
+PUSH2T.BPM_DBL_GAP_MS = 450;        // release -> next touch, for a double-tap
+PUSH2T.BPM_SETTLE_MS = 80;          // ignore the knob's twitch right after a touch
+PUSH2T._fineTouch = { A: { on: 0, off: 0, turned: false, lastHeld: 1e9, lastTurned: false },
+                      B: { on: 0, off: 0, turned: false, lastHeld: 1e9, lastTurned: false } };
+PUSH2T.fineTempoActive = function (side) {
+    return PUSH2T.selectedDeck === side && !PUSH2T.colorMode && !PUSH2T.grid.deck
+        && PUSH2T.scene !== 'clip';
+};
+PUSH2T.fineTempo = function (side, v) {
+    if (!PUSH2T.fineTempoActive(side)) { return; }
+    var group = side === 'A' ? '[Channel1]' : '[Channel2]';
+    var bpm = engine.getValue(group, 'bpm');
+    if (!(bpm > 0) || !(engine.getValue(group, 'file_bpm') > 0)) { return; }
+    var d = v < 64 ? v : v - 128;   // Push encoders: two's complement, speed-scaled
+    if (d === 0) { return; }
+    var now = Date.now(), target, t = PUSH2T._fineTouch[side];
+    if (t.on && now - t.on < PUSH2T.BPM_SETTLE_MS) { return; }   // a tap, not a turn
+    if (t.on) { t.turned = true; }
+    if (PUSH2T.shiftActive) {
+        target = d > 0 ? Math.floor(bpm + 0.005) + 1 : Math.ceil(bpm - 0.005) - 1;
+    } else {
+        target = Math.round((bpm + d * PUSH2T.BPM_FINE_STEP) * 100) / 100;
+    }
+    engine.setValue(group, 'bpm', target);
+    PUSH2T.drawStrip();
+    print('[PUSH2T] fine tempo ' + group + ' ' + bpm.toFixed(2) + ' -> ' + engine.getValue(group, 'bpm').toFixed(2));
+};
+PUSH2T.fineTempoTouch = function (side, v) {
+    // The knob's touch sensor is slow: a tap reads as ~0.5 s of touch, so a
+    // double-tap is a short touch, released, and touched again soon after
+    // (measured: ~0.2 s between release and the next touch).
+    var now = Date.now(), t = PUSH2T._fineTouch[side];
+    if (v === 0) {
+        if (t.on) { t.lastHeld = now - t.on; t.lastTurned = t.turned; t.off = now; t.on = 0; }
+        return;
+    }
+    if (t.on) { return; }   // already touched
+    var dbl = t.off && now - t.off < PUSH2T.BPM_DBL_GAP_MS && t.lastHeld < PUSH2T.BPM_TAP_MS && !t.lastTurned;
+    t.on = now; t.turned = false;
+    if (dbl && PUSH2T.fineTempoActive(side)) {
+        t.off = 0;
+        engine.setValue(side === 'A' ? '[Channel1]' : '[Channel2]', 'rate', 0);
+        PUSH2T.drawStrip();
+        print('[PUSH2T] fine tempo double-tap: reset pitch on deck ' + side);
+    }
+};
+
 // VU pads have no normal-mode action; the binding exists only so color-edit
 // mode can select them.
 PUSH2T.vuPad = function () {};
 
 // Clip scene routing: encoders and top-row buttons act on effects instead.
-PUSH2T.fxEnc72 = function (c, t, v) { if (PUSH2T.scene === 'clip') { PUSH2T.fxEncoder(72, v); } };
+PUSH2T.fxEnc72 = function (c, t, v) { if (PUSH2T.scene === 'clip') { PUSH2T.fxEncoder(72, v); } else { PUSH2T.fineTempo('A', v); } };
 PUSH2T.fxEnc73 = function (c, t, v) { if (PUSH2T.scene === 'clip') { PUSH2T.fxEncoder(73, v); } };
-PUSH2T.fxEnc76 = function (c, t, v) { if (PUSH2T.scene === 'clip') { PUSH2T.fxEncoder(76, v); } };
+PUSH2T.fxEnc76 = function (c, t, v) { if (PUSH2T.scene === 'clip') { PUSH2T.fxEncoder(76, v); } else { PUSH2T.fineTempo('B', v); } };
 PUSH2T.fxEnc77 = function (c, t, v) { if (PUSH2T.scene === 'clip') { PUSH2T.fxEncoder(77, v); } };
 [['rateA', 71], ['gainA', 74], ['rateB', 75], ['gainB', 78]].forEach(function (e) {
     var orig = PUSH2T[e[0]];
@@ -2766,9 +2872,9 @@ PUSH2T.fxTouch = function (encoder, v) {
     var u = encoder < 4 ? 1 : 2, idx = encoder % 4;
     if (idx < 3) { PUSH2T.fxSelect((u - 1) * 3 + idx + 1); }
 };
-PUSH2T.fxTouch2 = function (c, t, v) { PUSH2T.fxTouch(1, v); };
+PUSH2T.fxTouch2 = function (c, t, v) { PUSH2T.fxTouch(1, v); PUSH2T.fineTempoTouch('A', v); };
 PUSH2T.fxTouch3 = function (c, t, v) { PUSH2T.fxTouch(2, v); };
-PUSH2T.fxTouch6 = function (c, t, v) { PUSH2T.fxTouch(5, v); };
+PUSH2T.fxTouch6 = function (c, t, v) { PUSH2T.fxTouch(5, v); PUSH2T.fineTempoTouch('B', v); };
 PUSH2T.fxTouch7 = function (c, t, v) { PUSH2T.fxTouch(6, v); };
 // Encoders 1 and 5 are the jogs elsewhere: in Clip their touch-on selects
 // instead of grabbing the platter; touch-off still goes to the jog so a
@@ -2800,8 +2906,8 @@ PUSH2T.fxTouch7 = function (c, t, v) { PUSH2T.fxTouch(6, v); };
 [['deckSelA', '[Channel1]'], ['deckSelB', '[Channel2]']].forEach(function (e) {
     var orig = PUSH2T[e[0]];
     PUSH2T[e[0]] = function (c, t, v, st, g) {
-        if (PUSH2T.grid.deck) {   // SHIFT + deck select: edit that deck instead
-            if (v > 0 && PUSH2T.shiftActive && engine.getValue(e[1], 'track_loaded')) {
+        if (PUSH2T.grid.deck) {   // SELECT + deck select: edit that deck instead
+            if (v > 0 && PUSH2T.selectHeld && engine.getValue(e[1], 'track_loaded')) {
                 orig.call(PUSH2T, c, t, v, st, g);   // it becomes the selected deck too
                 PUSH2T.gridEnter(e[1]);
             }
